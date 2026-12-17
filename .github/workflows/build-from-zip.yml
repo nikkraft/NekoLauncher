@@ -1,8 +1,20 @@
 name: Build NekoLauncher
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Версия, например 1.1 или 1.1.2 (пусто = как в проекте)'
+        required: false
+        default: ''
+      zip:
+        description: 'Имя zip, например NekoLauncher-1.0.zip (пусто = самый новый)'
+        required: false
+        default: ''
   push:
     paths: ['NekoLauncher*.zip', '.github/workflows/build-from-zip.yml']
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -14,7 +26,39 @@ jobs:
           distribution: temurin
           java-version: 21
       - name: Unzip
-        run: unzip -q "$(ls NekoLauncher*.zip | sort -V | tail -n1)" -d work
+        env:
+          ZIP: ${{ inputs.zip }}
+        run: |
+          [ -n "$ZIP" ] || ZIP=$(ls NekoLauncher*.zip | sort -V | tail -n1)
+          if [ ! -f "$ZIP" ]; then
+            echo "::error::Нет файла '$ZIP'. Есть: $(ls *.zip | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "Собираю из $ZIP"
+          unzip -q "./$ZIP" -d work
+          GRADLEW=$(find work -maxdepth 2 -name gradlew | head -n1)
+          if [ -z "$GRADLEW" ]; then
+            echo "::error::В zip нет gradlew"
+            exit 1
+          fi
+          echo "PROJECT=$(dirname "$GRADLEW")" >> "$GITHUB_ENV"
+      - name: Version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$VERSION" ]; then
+            if ! [[ "$VERSION" =~ ^([0-9]{1,4})\.([0-9]{1,2})(\.([0-9]{1,2}))?$ ]]; then
+              echo "::error::Версия должна быть вида 1.1 или 1.1.2"
+              exit 1
+            fi
+            CODE=$((10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[4]:-0}))
+            for f in "$PROJECT"/app/build.gradle.kts "$PROJECT"/breathing-plugin/build.gradle.kts; do
+              sed -i -E "s/(versionName = )\"[^\"]*\"/\1\"$VERSION\"/; s/(versionCode = )[0-9]+/\1$CODE/" "$f"
+            done
+          else
+            VERSION=$(sed -n -E 's/^ *versionName = "([^"]+)".*/\1/p' "$PROJECT/app/build.gradle.kts" | head -n1)
+          fi
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -24,15 +68,31 @@ jobs:
             echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           fi
       - name: Build
-        working-directory: work/NekoLauncher-1.0
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          cd "$PROJECT"
           chmod +x gradlew
           ./gradlew :app:assembleRelease :breathing-plugin:assembleRelease
+      - name: Collect APK
+        run: |
+          mkdir -p apk
+          cp "$PROJECT"/app/build/outputs/apk/release/*.apk "apk/NekoLauncher-$APP_VERSION.apk"
+          cp "$PROJECT"/breathing-plugin/build/outputs/apk/release/*.apk "apk/NekoBreathe-$APP_VERSION.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: NekoLauncher-apk
-          path: work/NekoLauncher-1.0/**/build/outputs/apk/release/*.apk 
+          name: NekoLauncher-${{ env.APP_VERSION }}
+          path: apk/*.apk
+      - name: Release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$APP_VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" apk/*.apk --clobber
+          else
+            gh release create "$TAG" apk/*.apk --title "NekoLauncher $APP_VERSION" --notes "Сборка NekoLauncher $APP_VERSION" --target "$GITHUB_SHA"
+          fi 
